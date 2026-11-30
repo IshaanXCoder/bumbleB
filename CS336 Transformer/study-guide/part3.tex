@@ -1,0 +1,268 @@
+% ---------------- §3.4.4 ----------------
+\hsec{§3.4.4}{Softmax and scaled dot-product attention}{23--25}
+
+\subsection*{Softmax}
+\begin{formula}
+$\displaystyle \mathrm{softmax}(v)_i=\frac{\exp(v_i)}{\sum_{j=1}^{n}\exp(v_j)}$ \quad (eq.~10)
+\end{formula}
+\textbf{Problem:} $\exp(v_i)$ overflows to \texttt{inf} for large $v_i$, and $\texttt{inf}/\texttt{inf}=\texttt{NaN}$.
+\textbf{Fix:} softmax is unchanged if you add the same constant $c$ to every input:
+$\frac{e^{v_i+c}}{\sum_j e^{v_j+c}}=\frac{e^c e^{v_i}}{e^c\sum_j e^{v_j}}$. Choose $c=-\max_j v_j$, so the largest entry becomes 0 and every $\exp$ is in $(0,1]$.
+
+\textbf{Worked example.} $v=(1,2,3)$. Subtract 3: $(-2,-1,0)$. $\exp$: $(0.1353,\ 0.3679,\ 1)$, sum $1.5032$. Softmax $=(0.090,\ 0.245,\ 0.665)$. Now $v=(1001,1002,1003)$: naive $e^{1003}=\texttt{inf}$; stable version gives the identical $(0.090,0.245,0.665)$.
+
+\begin{exam}[--- Problem \texttt{softmax} (1 point)]
+A function taking a tensor and a dimension $i$; apply softmax along dimension $i$. Output has the input's shape; the $i$-th dimension becomes a probability distribution. \textbf{Use the subtract-the-max trick.}
+
+\textbf{Test:} \texttt{adapters.run\_softmax}, then \texttt{uv run pytest -k test\_softmax\_matches\_pytorch}.
+\end{exam}
+
+\subsection*{Attention}
+\begin{formula}
+$\displaystyle \mathrm{Attention}(Q,K,V)=\mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right)V$ \quad (eq.~11)
+\qquad $Q\in\mathbb R^{n\times d_k},\ K\in\mathbb R^{m\times d_k},\ V\in\mathbb R^{m\times d_v}$
+\end{formula}
+$Q,K,V$ are \emph{inputs} to this operation, not learnable parameters. Output shape $n\times d_v$.
+
+\begin{center}\small
+\begin{tabular}{lll}
+\toprule
+\textbf{Step} & \textbf{Computation} & \textbf{Shape}\\
+\midrule
+1. Scores & $S=QK^\top/\sqrt{d_k}$ & $n\times m$\\
+2. Mask (optional) & set $S_{ij}=-\infty$ where mask is False & $n\times m$\\
+3. Weights & $P=\mathrm{softmax}(S)$ along the \textbf{key} axis (last) & $n\times m$, rows sum to 1\\
+4. Mix values & $O=PV$ & $n\times d_v$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{simple}
+Each query asks a question; each key advertises what its token contains. The score says how well they match. Softmax turns the scores into percentages, and the output is that percentage-weighted average of the values.
+\end{simple}
+
+\begin{background}[Why divide by $\sqrt{d_k}$?]
+If entries of $q$ and $k$ are independent with mean 0, variance 1, then $q\cdot k$ is a sum of $d_k$ such products and has variance $d_k$. Big scores push softmax into a near one-hot regime with tiny gradients. Dividing by $\sqrt{d_k}$ brings the variance back to 1.
+\end{background}
+
+\subsection*{Masking}
+A mask $M\in\{\text{True},\text{False}\}^{n\times m}$. \textbf{True at $(i,j)$ = query $i$ \emph{does} attend to key $j$} (``information flows''). Example: the $1\times3$ mask \texttt{[[True, True, False]]} lets the single query see only the first two keys. Implement by adding $-\infty$ to the pre-softmax scores where the mask is False --- far cheaper than running attention on sub-sequences.
+
+\textbf{Worked example.} One query, 3 keys, all scores equal, values $v_1=(1,0)$, $v_2=(0,1)$, $v_3=(5,5)$. No mask: weights $(\tfrac13,\tfrac13,\tfrac13)$, output $(2,2)$. Mask \texttt{[T,T,F]}: weights $(\tfrac12,\tfrac12,0)$, output $(0.5,0.5)$ --- $v_3$ has no effect at all.
+
+\begin{keyidea}[Traps]
+\begin{itemize}
+\item Mask \textbf{before} softmax (add $-\infty$), never after (zeroing after softmax breaks ``rows sum to 1'').
+\item Polarity: True = keep. Inverting it is the most common bug.
+\item Use \texttt{transpose(-2,-1)} (or einsum), not \texttt{.T}, so extra batch dims work.
+\end{itemize}
+\end{keyidea}
+
+\begin{exam}[--- Problem \texttt{scaled\_dot\_product\_attention} (5 points)]
+Keys and queries of shape \shape{batch\_size, ..., seq\_len, d\_k}, values \shape{batch\_size, ..., seq\_len, d\_v}, where \texttt{...} is any number of extra batch-like dims. Return \shape{batch\_size, ..., seq\_len, d\_v}. Support an optional boolean mask of shape \shape{seq\_len, seq\_len}: probabilities at True positions sum to 1; at False positions are \textbf{zero}.
+
+\textbf{Test:} \texttt{adapters.run\_scaled\_dot\_product\_attention}. \texttt{uv run pytest -k test\_scaled\_dot\_product\_attention} (3-D inputs) and \texttt{-k test\_4d\_scaled\_dot\_product\_attention} (4-D inputs).
+\end{exam}
+
+% ---------------- §3.4.5 ----------------
+\hsec{§3.4.5}{Causal multi-head self-attention}{25--26}
+
+\begin{formula}
+\begin{tabular}{c}
+$\mathrm{MultiHead}(Q,K,V)=\mathrm{Concat}(\mathrm{head}_1,\dots,\mathrm{head}_h)$, \quad $\mathrm{head}_i=\mathrm{Attention}(Q_i,K_i,V_i)$ \quad (eq.~12--13)\\[6pt]
+$\mathrm{MultiHeadSelfAttention}(x)=W_O\,\mathrm{MultiHead}(W_Qx,\ W_Kx,\ W_Vx)$ \quad (eq.~14)
+\end{tabular}
+\end{formula}
+\begin{itemize}
+\item $Q_i,K_i,V_i$ = slice number $i$ (width $d_k$ or $d_v$) of the projected $Q,K,V$ along the embedding dim.
+\item Learnable: $W_Q,W_K\in\mathbb R^{hd_k\times d_{model}}$, $W_V\in\mathbb R^{hd_v\times d_{model}}$, $W_O\in\mathbb R^{d_{model}\times hd_v}$.
+\item Think of $W_Q,W_K,W_V$ as per-head matrices stacked along the output dimension $\Rightarrow$ \textbf{3 matmuls total} for all heads' Q, K, V (stretch goal: 1 matmul with a fused weight).
+\item Set $d_k=d_v=d_{model}/h$, so the heads do \textbf{not} add parameters.
+\end{itemize}
+
+\subsection*{Shape ledger ($B=2$, $T=3$, $D=8$, $H=2$, $d_k=4$)}
+\begin{center}\small
+\begin{tabular}{lll}
+\toprule
+\textbf{Step} & \textbf{Operation} & \textbf{Shape}\\
+\midrule
+input & $x$ & \shape{2, 3, 8}\\
+project & $W_Qx$, $W_Kx$, $W_Vx$ & \shape{2, 3, 8} each\\
+split heads & \texttt{"b t (h d) -> b h t d"} & \shape{2, 2, 3, 4}\\
+RoPE & on $q$, $k$ only, positions \shape{3} broadcast & \shape{2, 2, 3, 4}\\
+scores & $qk^\top/\sqrt4$ + causal mask & \shape{2, 2, 3, 3}\\
+mix & $PV$ & \shape{2, 2, 3, 4}\\
+merge heads & \texttt{"b h t d -> b t (h d)"} & \shape{2, 3, 8}\\
+output & $W_O(\cdot)$ & \shape{2, 3, 8}\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection*{Causal masking}
+Predicting token $i+1$ from the prefix $t_1..t_i$ must not use $t_{i+1}..t_n$: at inference those tokens don't exist yet, and in training they would leak the answer. Naive fix: run attention $n$ times, once per prefix. Better: a \term{causal mask} allowing token $i$ to attend to all $j\le i$:
+\[
+M=\begin{pmatrix}\text{T}&\text{F}&\text{F}\\ \text{T}&\text{T}&\text{F}\\ \text{T}&\text{T}&\text{T}\end{pmatrix}\quad\text{(lower-triangular, incl.\ diagonal)}
+\]
+Build it with \texttt{torch.triu} or a broadcast index comparison ($j\le i$), and reuse your SDPA's mask support.
+
+\subsection*{Applying RoPE}
+\begin{itemize}
+\item Apply RoPE to \textbf{queries and keys, not values}. (Position should affect \emph{who} attends to whom, not \emph{what} is retrieved.)
+\item The head dimension is a \textbf{batch dimension}: the exact same rotation is applied for every head.
+\end{itemize}
+
+\begin{keyidea}[Check · prefix invariance]
+Change only the \emph{last} token of an input: outputs at all earlier positions must not change. If they do, the mask is wrong (or something mixes positions outside attention).
+\end{keyidea}
+
+\begin{exam}[--- Problem \texttt{multihead\_self\_attention} (5 points)]
+\texttt{nn.Module} accepting at least \texttt{d\_model: int} and \texttt{num\_heads: int}. Use $d_k=d_v=d_{model}/h$. Causal mask; RoPE on Q and K.
+
+\textbf{Test:} \texttt{adapters.run\_multihead\_self\_attention}, then \texttt{uv run pytest -k test\_multihead\_self\_attention}.
+\end{exam}
+
+% ---------------- §3.5 ----------------
+\hsec{§3.5}{The full Transformer LM}{26--27}
+
+\subsection*{The block}
+Two sub-layers (MHA, then SwiGLU FFN). In each: RMSNorm $\to$ main operation $\to$ add the residual. The first half is
+\begin{formula}
+$y = x + \mathrm{MultiHeadSelfAttention}(\mathrm{RMSNorm}(x))$ \quad (eq.~15)
+\end{formula}
+and the second half does the same with the FFN and a \emph{second}, separate RMSNorm, adding onto $y$.
+
+\begin{exam}[--- Problem \texttt{transformer\_block} (3 points)]
+Pre-norm block as in §3.4 / Figure 2. Accept at least \texttt{d\_model}, \texttt{num\_heads}, \texttt{d\_ff}.
+
+\textbf{Test:} \texttt{adapters.run\_transformer\_block}, then \texttt{uv run pytest -k test\_transformer\_block}. \textbf{Deliverable:} block code passing the tests.
+\end{exam}
+
+\subsection*{The language model}
+Token embedding $\to$ \texttt{num\_layers} blocks $\to$ final RMSNorm $\to$ LM head $\to$ \textbf{logits} (an unnormalised distribution over the vocabulary).
+
+\begin{center}\small
+\begin{tabular}{lll}
+\toprule
+\textbf{Stage} & \textbf{Shape} & \textbf{Notes}\\
+\midrule
+token IDs & \shape{B, T} & integers in $[0,V)$\\
+embedding & \shape{B, T, D} & lookup\\
+$L$ blocks & \shape{B, T, D} & each with its own weights (\texttt{nn.ModuleList})\\
+final RMSNorm & \shape{B, T, D} & \\
+LM head & \shape{B, T, V} & Linear $D\to V$, no bias, \textbf{no softmax}\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{exam}[--- Problem \texttt{transformer\_lm} (3 points)]
+Accept all block parameters plus:
+\begin{itemize}
+\item \texttt{vocab\_size: int} --- sizes the token embedding matrix;
+\item \texttt{context\_length: int} --- maximum context; sizes the RoPE sin/cos buffer;
+\item \texttt{num\_layers: int} --- number of blocks.
+\end{itemize}
+\textbf{Test:} \texttt{adapters.run\_transformer\_lm}, then \texttt{uv run pytest -k test\_transformer\_lm}. \textbf{Deliverable:} an LM module passing the tests.
+\end{exam}
+
+% ---------------- Accounting ----------------
+\hsec{§3.5}{Resource accounting (\texttt{transformer\_accounting})}{27--28}
+
+Almost all FLOPs are matrix multiplies, so: (1) list every matmul in a forward pass; (2) convert each to FLOPs.
+\begin{formula}
+\textbf{Rule:} $A\in\mathbb R^{m\times n}$, $B\in\mathbb R^{n\times p}$ $\Rightarrow$ $AB$ costs $2mnp$ FLOPs
+\end{formula}
+Why: each of the $mp$ output entries is a dot product of length $n$: $n$ multiplies + $n$ adds $=2n$ FLOPs. Total $(2n)(mp)$.
+
+\subsection*{Parameters}
+\begin{center}\small
+\begin{tabular}{llll}
+\toprule
+\textbf{Component} & \textbf{Shape} & \textbf{Count} & \textbf{How many}\\
+\midrule
+Token embedding & \shape{V, D} & $VD$ & 1\\
+$W_Q,W_K,W_V,W_O$ & \shape{D, D} each & $4D^2$ & per block\\
+SwiGLU $W_1,W_3$ / $W_2$ & \shape{F, D} / \shape{D, F} & $3DF$ & per block\\
+2 RMSNorm gains & \shape{D} each & $2D$ & per block\\
+Final RMSNorm & \shape{D} & $D$ & 1\\
+LM head (not tied) & \shape{V, D} & $VD$ & 1\\
+\bottomrule
+\end{tabular}
+\end{center}
+\begin{formula}
+$P = L\,(4D^2+3DF+2D) + 2VD + D$
+\end{formula}
+RoPE tables are non-persistent buffers, not parameters. Heads add nothing (they are slices).
+
+\subsection*{Forward FLOPs (one sequence of length $T$)}
+\begin{center}\small
+\begin{tabular}{llll}
+\toprule
+\# & \textbf{Matmul} & \textbf{Shapes} & \textbf{FLOPs}\\
+\midrule
+1 & Q, K, V projections & $[T,D]\times[D,D]$, $\times3$ & $6TD^2$ per block\\
+2 & Output projection $W_O$ & $[T,D]\times[D,D]$ & $2TD^2$ per block\\
+3 & Scores $QK^\top$ & $[T,d_k]\times[d_k,T]$, $\times H$ & $2T^2D$ per block\\
+4 & Weighted sum $PV$ & $[T,T]\times[T,d_k]$, $\times H$ & $2T^2D$ per block\\
+5 & SwiGLU $W_1$, $W_3$ & $[T,D]\times[D,F]$, $\times2$ & $4TDF$ per block\\
+6 & SwiGLU $W_2$ & $[T,F]\times[F,D]$ & $2TDF$ per block\\
+7 & LM head & $[T,D]\times[D,V]$ & $2TDV$ once\\
+\bottomrule
+\end{tabular}
+\end{center}
+\begin{formula}
+$\text{FLOPs}_{\text{fwd}} = L\,(8TD^2 + 4T^2D + 6TDF) + 2TDV$
+\end{formula}
+Ignored (state it): embedding lookup ($\approx0$), RMSNorm, RoPE, softmax, SiLU, gating, residual adds --- all element-wise, tiny next to matmuls. The causal mask does \emph{not} halve attention FLOPs in a dense implementation.
+
+\textbf{Toy check} ($V{=}11$, $D{=}8$, $H{=}2$, $F{=}16$, $L{=}2$, $T{=}3$): $P=1{,}496$; forward FLOPs $=8{,}784$. (The reference code in Appendix B asserts the 1,496.)
+
+\subsection*{Answers}
+\textbf{(a) GPT-2 XL} ($V{=}50257$, $T{=}1024$, $L{=}48$, $D{=}1600$, $H{=}25$, $F{=}4288$).
+Per block: $4D^2=10{,}240{,}000$; $3DF=20{,}582{,}400$; $2D=3{,}200$ $\Rightarrow 30{,}825{,}600$. $\times48 = 1{,}479{,}628{,}800$. Plus $2VD=160{,}822{,}400$ and $D=1{,}600$.
+\begin{formula}
+$P = 1{,}640{,}452{,}800\ (\approx1.64\text{B})$; FP32 memory $=4P\approx6.56$ GB $=6.11$ GiB
+\end{formula}
+
+\textbf{(b) Forward FLOPs at $T=1024$:} the 7 matmuls above. Values for XL:
+\begin{center}\small
+\begin{tabular}{lrr}
+\toprule
+\textbf{Component} & \textbf{FLOPs} & \textbf{Share}\\
+\midrule
+Q/K/V projections ($6LTD^2$) & $7.55\times10^{11}$ & 21.5\%\\
+Output projection ($2LTD^2$) & $2.52\times10^{11}$ & 7.2\%\\
+$QK^\top$ + $PV$ ($4LT^2D$) & $3.22\times10^{11}$ & 9.2\%\\
+SwiGLU FFN ($6LTDF$) & $2.02\times10^{12}$ & 57.5\%\\
+LM head ($2TDV$) & $1.65\times10^{11}$ & 4.7\%\\
+\midrule
+\textbf{Total} & $\mathbf{3.52\times10^{12}}$ & 100\%\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{(c)} The SwiGLU feed-forward layers dominate ($\approx57\%$), followed by the attention projections ($\approx29\%$); the $T^2$ attention core is $\approx9\%$ and the LM head $\approx5\%$.
+
+\textbf{(d) Scaling with model size} ($T=1024$; $d_{ff}$ assumed by the same $\tfrac83$/64 rule: 2048, 2752, 3392 --- state this, since the handout does not give it).
+\begin{center}\small
+\begin{tabular}{lrrrrr}
+\toprule
+\textbf{Model} & \textbf{Attn proj} & \textbf{Attn $T^2$} & \textbf{FFN} & \textbf{LM head} & \textbf{Total FLOPs}\\
+\midrule
+Small (12L, 768) & 19.9\% & 13.3\% & 39.8\% & 27.1\% & $2.92\times10^{11}$\\
+Medium (24L, 1024) & 24.8\% & 12.4\% & 50.1\% & 12.7\% & $8.30\times10^{11}$\\
+Large (36L, 1280) & 27.3\% & 10.9\% & 54.3\% & 7.4\% & $1.77\times10^{12}$\\
+XL (48L, 1600) & 28.6\% & 9.2\% & 57.5\% & 4.7\% & $3.52\times10^{12}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+As models grow, the FFN and attention projections ($\propto LD^2$) take a larger share, while the attention $T^2$ core ($\propto LT^2D$, only linear in $D$) and especially the LM head ($\propto D$, independent of $L$) shrink.
+
+\textbf{(e) XL at $T=16{,}384$:} total $\approx1.34\times10^{14}$ FLOPs, about $38\times$ the $T=1024$ cost (linear terms $\times16$, the $T^2$ term $\times256$). The attention $T^2$ core jumps from $9\%$ to $\approx62\%$ and becomes dominant; FFN falls to $24\%$, projections to $12\%$, LM head to $2\%$.
+
+\begin{exam}[--- Problem \texttt{transformer\_accounting} (5 points, written)]
+(a) parameter count + FP32 memory (1--2 sentences). (b) list of matmuls with descriptions + total FLOPs. (c) which parts cost most (1--2 sentences). (d) breakdown as proportions for small/medium/large + 1--2 sentences on the trend. (e) effect of 16{,}384 context (1--2 sentences). State your assumptions ($d_{ff}$ for (d), what you ignore, GB vs.\ GiB).
+\end{exam}
+
+\begin{keyidea}[Rules of thumb]
+Non-attention FLOPs $=2T\times$(matmul weights) --- each weight does one multiply-add per token. Hence ``forward $\approx2\times$params FLOPs per token'', backward $\approx2\times$ forward, training $\approx6\times$params$\times$tokens. The $T^2$ attention term is what this rule leaves out.
+\end{keyidea}

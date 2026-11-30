@@ -1,0 +1,38 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[a4paper,top=2.2cm,bottom=2.2cm,left=2.3cm,right=2.3cm,headheight=14pt]{geometry}
+\usepackage{fontspec}
+\setmainfont{Georgia}[Path=/System/Library/Fonts/Supplemental/,UprightFont=Georgia.ttf,BoldFont={Georgia Bold.ttf},ItalicFont={Georgia Italic.ttf},BoldItalicFont={Georgia Bold Italic.ttf},Scale=0.93]
+\setsansfont{Avenir Next}
+\setmonofont{Menlo}[Scale=0.82]
+\usepackage{amsmath,amssymb,graphicx,xcolor,titlesec,fancyhdr,enumitem,booktabs,array,tabularx,setspace,needspace,listings,multicol}
+\usepackage[most]{tcolorbox}
+\usepackage{tikz}\usetikzlibrary{arrows.meta,calc,positioning}
+\usepackage[hidelinks]{hyperref}
+\setstretch{1.15}\setlength{\parindent}{0pt}\setlength{\parskip}{5pt}
+\definecolor{clay}{HTML}{C15F3C}\definecolor{claylight}{HTML}{F6E7DF}\definecolor{cream}{HTML}{FAF7F2}
+\definecolor{ink}{HTML}{2B2A27}\definecolor{muted}{HTML}{6B675F}
+\definecolor{examred}{HTML}{B3261E}\definecolor{exambg}{HTML}{FDECEA}
+\definecolor{sage}{HTML}{4F6F52}\definecolor{sagebg}{HTML}{EEF3EC}
+\definecolor{bluegray}{HTML}{3D5A80}\definecolor{bluebg}{HTML}{EDF2F8}
+\color{ink}\setlength{\emergencystretch}{3em}
+\titleformat{\section}{\sffamily\bfseries\Large\color{clay}}{}{0pt}{}[\vspace{-4pt}{\color{clay}\rule{\linewidth}{0.8pt}}]
+\titleformat{\subsection}{\sffamily\bfseries\large\color{ink}}{}{0pt}{}
+\titleformat{\subsubsection}{\sffamily\bfseries\normalsize\color{ink}}{}{0pt}{}
+\titlespacing*{\section}{0pt}{14pt}{6pt}
+\titlespacing*{\subsection}{0pt}{10pt}{3pt}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\sffamily\small\color{muted}CS336 Assignment 1}\fancyhead[R]{\sffamily\small\color{muted}Section 3 --- Transformer LM Architecture}
+\fancyfoot[C]{\sffamily\small\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0pt}
+\setlist{itemsep=2pt,topsep=2pt,leftmargin=18pt}
+\newtcolorbox{keyidea}[1][Key idea]{enhanced,breakable,colback=claylight,colframe=clay,boxrule=0pt,leftrule=3pt,arc=2pt,fonttitle=\sffamily\bfseries\small,coltitle=clay,colbacktitle=claylight,title={#1},attach title to upper={\par},left=8pt,right=8pt,top=6pt,bottom=6pt}
+\newtcolorbox{exam}[1][]{enhanced,breakable,colback=exambg,colframe=examred,boxrule=0.8pt,arc=2pt,fonttitle=\sffamily\bfseries\small,coltitle=white,colbacktitle=examred,title={$\bigstar$ MUST KNOW #1},left=8pt,right=8pt,top=5pt,bottom=5pt}
+\newtcolorbox{simple}[1][In simple words]{enhanced,breakable,colback=sagebg,colframe=sage,boxrule=0pt,leftrule=3pt,arc=2pt,fonttitle=\sffamily\bfseries\small,coltitle=sage,colbacktitle=sagebg,title={#1},attach title to upper={\par},left=8pt,right=8pt,top=6pt,bottom=6pt}
+\newtcolorbox{background}[1][Background you need (not in the handout)]{enhanced,breakable,colback=bluebg,colframe=bluegray,boxrule=0pt,leftrule=3pt,arc=2pt,fonttitle=\sffamily\bfseries\small,coltitle=bluegray,colbacktitle=bluebg,title={#1},attach title to upper={\par},left=8pt,right=8pt,top=6pt,bottom=6pt}
+\newtcolorbox{formula}{enhanced,colback=white,colframe=examred,boxrule=1.2pt,arc=3pt,left=10pt,right=10pt,top=4pt,bottom=4pt,halign=center}
+\newtcolorbox{slidebox}{enhanced,colback=cream,colframe=muted!40,boxrule=0.5pt,arc=2pt,halign=center,left=6pt,right=6pt,top=6pt,bottom=4pt}
+\newcommand{\hsec}[3]{\needspace{10\baselineskip}\section{Handout #1 \;·\; #2 {\normalsize\color{muted}(p.~#3)}}}
+\newcommand{\fromfig}[2]{\begin{slidebox}#2\par\vspace{2pt}{\sffamily\footnotesize\color{muted}#1}\end{slidebox}}
+\newcommand{\term}[1]{\textbf{\color{clay}#1}}
+\newcommand{\shape}[1]{\texttt{(#1)}}
+\lstset{basicstyle=\ttfamily\footnotesize,keywordstyle=\color{bluegray}\bfseries,commentstyle=\color{sage}\itshape,stringstyle=\color{clay},breaklines=true,columns=fullflexible,frame=single,rulecolor=\color{muted!40},backgroundcolor=\color{cream},numbers=left,numberstyle=\tiny\color{muted},xleftmargin=14pt,showstringspaces=false,language=Python}

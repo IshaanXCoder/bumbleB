@@ -1,0 +1,253 @@
+% ---------------- TITLE PAGE ----------------
+\thispagestyle{empty}
+\begin{center}
+\vspace*{1.2cm}
+{\sffamily\color{muted}\large Stanford CS336 · Language Modeling from Scratch}\\[6pt]
+{\sffamily\bfseries\color{clay}\fontsize{30}{36}\selectfont Assignment 1 · Section 3}\\[8pt]
+{\sffamily\bfseries\Huge Transformer LM Architecture}\\[10pt]
+{\large A simple, section-by-section study guide}\\[4pt]
+{\color{muted}Handout v26.0.3 (Spring 2026), printed pages 13--28 · 11 problems · 29 points}
+\end{center}
+\vspace{0.8cm}
+\begin{center}
+\includegraphics[width=0.33\linewidth]{fig1.png}\hspace{1cm}\includegraphics[width=0.33\linewidth]{fig2.png}
+\end{center}
+\vspace{0.4cm}
+\begin{tcolorbox}[enhanced,colback=cream,colframe=muted!50,boxrule=0.6pt,arc=3pt,title={How to use this guide},fonttitle=\sffamily\bfseries,coltitle=ink,colbacktitle=cream]
+This guide follows the handout \textbf{in order}, one section per handout subsection, with the page number in every heading. You do not need the handout open: every figure, equation, interface and ``make sure to'' rule is reproduced here.
+
+\begin{itemize}[itemsep=1pt]
+\item[\textcolor{clay}{$\blacksquare$}] \textbf{Orange box} --- a key idea or trap to remember.
+\item[\textcolor{examred}{$\blacksquare$}] \textbf{Red box} --- graded problem (with points), required interface, ``make sure to'' rules, and the test command. These are what gets marked.
+\item[\textcolor{sage}{$\blacksquare$}] \textbf{Green box} --- the same idea in plain words / an analogy.
+\item[\textcolor{bluegray}{$\blacksquare$}] \textbf{Blue box} --- background that is \emph{not} in the handout but that you need to follow it.
+\item[\textcolor{examred}{$\square$}] \textbf{Red-framed formula} --- a formula to memorise, usually with a worked number example.
+\end{itemize}
+Highlights come from the handout alone (no lecture notes were supplied). Back of the guide: revision table, likely questions, 12 practice MCQs with answers, a debugging table, and (Appendix B) a verified reference implementation.
+\end{tcolorbox}
+\newpage
+
+% ---------------- BASICS ----------------
+\section{Before we start: the basics this section assumes}
+
+\begin{background}[Basic 1 · Tensors and shapes]
+A \term{tensor} is an $n$-dimensional array of numbers. Its \term{shape} lists the size of each axis. A batch of 2 sentences, each 5 tokens long, each token a 8-number vector, is a tensor of shape \shape{2, 5, 8}. Almost every bug in this section is a \emph{shape} bug, so we write the shape next to every object.
+\end{background}
+
+\begin{background}[Basic 2 · Matrix multiply]
+For $A\in\mathbb R^{m\times n}$ and $B\in\mathbb R^{n\times p}$, $(AB)_{ij}=\sum_{k} A_{ik}B_{kj}$. The inner sizes ($n$) must match; the result is $m\times p$. A \term{linear layer} is just ``multiply by a learned matrix''.
+\end{background}
+
+\begin{background}[Basic 3 · Neural network module, parameter, forward]
+In PyTorch a model is an \texttt{nn.Module}. Learned numbers live in \texttt{nn.Parameter} objects (so the optimizer can find them). The \texttt{forward} method says how to turn inputs into outputs. Calling \texttt{module(x)} runs \texttt{forward}.
+\end{background}
+
+\begin{background}[Basic 4 · Probabilities from scores]
+A model outputs raw scores called \term{logits} (any real numbers). \term{Softmax} turns them into probabilities: positive and summing to 1. Bigger logit $\Rightarrow$ bigger probability.
+\end{background}
+
+\begin{background}[Basic 5 · Tokens]
+Text is first cut into \term{tokens} by the tokenizer (Section 2 of the assignment). Each token is an integer ID from $0$ to $V-1$, where $V$ is the \term{vocabulary size}. The model in Section 3 only ever sees these integers.
+\end{background}
+
+\subsection*{Notation used everywhere}
+\begin{center}\small
+\begin{tabular}{>{$}l<{$}lll}
+\toprule
+\textbf{Symbol} & \textbf{Code name} & \textbf{Meaning} & \textbf{GPT-2 XL value}\\
+\midrule
+B & \texttt{batch\_size} & sequences processed together & --\\
+T & \texttt{seq\_len} & tokens in the current input & up to 1024\\
+D & \texttt{d\_model} & width of each token vector (residual stream) & 1600\\
+F & \texttt{d\_ff} & inner width of the feed-forward net & 4288\\
+H & \texttt{num\_heads} & attention heads & 25\\
+d_k = d_v & \texttt{d\_k} & per-head width, $D/H$ & 64\\
+V & \texttt{vocab\_size} & number of distinct tokens & 50257\\
+L & \texttt{num\_layers} & number of Transformer blocks & 48\\
+\Theta & \texttt{theta} & RoPE base constant & 10000\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ---------------- §3 intro ----------------
+\hsec{§3}{What a language model computes}{13}
+
+\subsection*{Input and output}
+The handout opens by fixing the contract of the whole model:
+\begin{itemize}
+\item \textbf{Input:} a batch of token IDs, an integer tensor of shape \shape{batch\_size, sequence\_length}.
+\item \textbf{Output:} for \emph{every} position, a distribution over the vocabulary, shape \shape{batch\_size, sequence\_length, vocab\_size}. Row $t$ is the model's guess for the token at position $t+1$.
+\end{itemize}
+
+\subsection*{Training vs.\ generation}
+\begin{itemize}
+\item \textbf{Training:} compare each position's predicted distribution with the true next token using cross-entropy loss (Section 4). One forward pass gives a prediction at all $T$ positions at once.
+\item \textbf{Generation:} take only the \emph{last} position's distribution, pick a token (most likely, or sample), append it to the input, and repeat.
+\end{itemize}
+
+\begin{simple}
+The model is a very fast ``guess the next word'' machine. During training it makes a guess after every word of a sentence simultaneously and gets told how wrong each guess was. During generation it guesses one word, writes it down, and guesses again.
+\end{simple}
+
+\begin{keyidea}[Trap · probabilities vs.\ logits]
+The intro says the model returns a \emph{normalised distribution}, and Figure 1 even ends in a Softmax box. But in §3.5 the \texttt{transformer\_lm} problem asks for the \textbf{unnormalised logits}. Your \texttt{forward} must return logits; softmax is applied later (inside the loss, or when sampling).
+\end{keyidea}
+
+% ---------------- §3.1 ----------------
+\hsec{§3.1}{The Transformer LM at a glance}{13--14}
+
+\begin{center}
+\begin{minipage}[t]{0.48\linewidth}
+\fromfig{Figure 1 (handout p.~13) · the whole model}{\includegraphics[width=0.92\linewidth]{fig1.png}}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\linewidth}
+\fromfig{Figure 2 (handout p.~13) · one pre-norm block}{\includegraphics[width=0.92\linewidth]{fig2.png}}
+\end{minipage}
+\end{center}
+
+\subsection*{What Figure 1 shows (read bottom to top)}
+\begin{enumerate}
+\item \textbf{Inputs} --- token IDs, \shape{B, T}.
+\item \textbf{Token Embedding} (red) --- each ID is replaced by a learned vector of length $D$, giving \shape{B, T, D}.
+\item \textbf{Transformer Block} $\times$ \texttt{num\_layers} (grey, the brace) --- $L$ identical-shaped blocks, each \shape{B,T,D} $\to$ \shape{B,T,D}. The ``\dots'' means ``repeat''. The blocks share a \emph{design}, not weights: each has its own parameters.
+\item \textbf{Norm} (yellow) --- one final RMSNorm after the last block. Needed because of the pre-norm design (see §3.4).
+\item \textbf{Linear (Output Embedding)} (purple) --- the \term{LM head}: a learned matrix mapping $D\to V$, giving logits \shape{B, T, V}.
+\item \textbf{Softmax} (green) $\to$ \textbf{Output Probabilities}. Conceptual only --- your module stops at the logits.
+\end{enumerate}
+
+\subsection*{What Figure 2 shows (one block)}
+\begin{itemize}
+\item The \textbf{input arrow} at the bottom has shape \shape{batch\_size, seq\_len, d\_model}; the output arrow at the top has the \emph{same} shape.
+\item The tall \textbf{straight vertical line} on the left is the \term{residual stream}: the input travels up untouched.
+\item \textbf{First sub-layer:} the stream branches right $\to$ \textbf{Norm} $\to$ \textbf{Causal Multi-Head Self-Attention w/ RoPE} (orange) $\to$ back into the green \textbf{Add}.
+\item \textbf{Second sub-layer:} branch right again $\to$ \textbf{Norm} $\to$ \textbf{Position-Wise Feed-Forward} (blue) $\to$ green \textbf{Add}.
+\item Note the Norm sits \emph{before} each sub-layer (inside the branch), never on the main line. That is what ``pre-norm'' means.
+\end{itemize}
+
+\begin{formula}
+$h = x + \mathrm{MHA}\big(\mathrm{RMSNorm}_1(x)\big),\qquad y = h + \mathrm{FFN}\big(\mathrm{RMSNorm}_2(h)\big)$
+\end{formula}
+
+\begin{simple}
+Think of the residual stream as a conveyor belt carrying each token's vector up through the model. Each sub-layer looks at a \emph{normalised copy} of what is on the belt, computes an update, and \emph{adds} the update back onto the belt. Attention lets tokens share information with earlier tokens; the feed-forward net processes each token on its own.
+\end{simple}
+
+% ---------------- §3.2 ----------------
+\hsec{§3.2}{Batching, einsum and efficient computation}{14--17}
+
+\subsection*{``Batch-like'' dimensions}
+The same computation is repeated over many independent slices. The handout lists three:
+\begin{itemize}
+\item \textbf{Batch elements} --- every sequence gets the same forward pass.
+\item \textbf{Sequence positions} --- ``position-wise'' ops (RMSNorm, feed-forward) act identically on every token.
+\item \textbf{Attention heads} --- attention runs independently per head.
+\end{itemize}
+Many PyTorch ops accept extra leading dims and broadcast over them. Example: data $D$ of shape \shape{batch, seq, d\_model} times $A$ of shape \shape{d\_model, d\_model}: \texttt{D @ A} batches over \shape{batch, seq} automatically.
+
+\begin{keyidea}
+Write every function so it works with \textbf{any number of leading batch dimensions}, and keep those dimensions at the \emph{front} of the shape. Use \texttt{...} in einsum patterns and index from the end (\texttt{dim=-1}, \texttt{transpose(-2,-1)}).
+\end{keyidea}
+
+\subsection*{Einsum notation (einops / einx)}
+Two key ops cover nearly all ML code:
+\begin{itemize}
+\item \texttt{einsum} --- tensor contraction (multiply and sum) over named axes.
+\item \texttt{rearrange} --- reorder, split, or merge axes.
+\end{itemize}
+The handout recommends \texttt{einops} for beginners and \texttt{einx} for people already comfortable. Both are installed. Named axes make the code \emph{self-documenting}: ``documentation is implementation''.
+
+\textbf{Example 1 (batched matmul).} Instead of \texttt{Y = D @ A.T}:
+\begin{lstlisting}[numbers=none]
+Y = einsum(D, A, "batch sequence d_in, d_out d_in -> batch sequence d_out")
+Y = einsum(D, A, "... d_in, d_out d_in -> ... d_out")   # any leading dims
+\end{lstlisting}
+\textbf{Example 2 (broadcast).} 64 images \shape{b, h, w, c}, 10 dimming factors: \texttt{einsum(images, dim\_by, "batch height width channel, dim\_value -> batch dim\_value height width channel")} gives \shape{64, 10, 128, 128, 3} in one line --- no manual \texttt{rearrange} to insert size-1 axes.
+
+\textbf{Example 3 (pixel mixing).} Mix all pixels per channel with $B\in\mathbb R^{1024\times1024}$: flatten \texttt{(height width)} into one axis with \texttt{rearrange}, contract with \texttt{einsum}, then split back with \texttt{height=..., width=...}. The plain-PyTorch version needs \texttt{view}, two \texttt{transpose}s and another \texttt{view}, and is easy to get wrong.
+
+For tensors where einsum is not used, the handout suggests type hints via \texttt{jaxtyping}.
+
+\begin{exam}[--- notation pattern]
+In einsum the \textbf{axis that appears in both inputs but not the output is summed}. In \texttt{"... d\_in, d\_out d\_in -> ... d\_out"}, \texttt{d\_in} is contracted. Get used to reading these strings: the reference code uses them throughout.
+\end{exam}
+
+% ---------------- §3.2.1 ----------------
+\hsec{§3.2.1}{Mathematical notation and memory ordering}{17}
+
+\begin{center}\small
+\begin{tabular}{lll}
+\toprule
+ & \textbf{Row-vector convention} & \textbf{Column-vector convention}\\
+\midrule
+Linear map & $y = xW^\top$ \quad (eq.~1) & $y = Wx$ \quad (eq.~2)\\
+Shapes & $x\in\mathbb R^{1\times d_{in}}$, $W\in\mathbb R^{d_{out}\times d_{in}}$ & $x\in\mathbb R^{d_{in}}$, same $W$\\
+Batch axis & first: $X\in\mathbb R^{\text{batch}\times d_{in}}$ & last: $\tilde X\in\mathbb R^{d_{in}\times\text{batch}}$\\
+Fits & PyTorch / NumPy (row-major) & usual maths / Matlab, Julia, Fortran\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keyidea}
+The handout \textbf{writes maths with column vectors} ($y=Wx$) but PyTorch is row-major with the batch first. So in code a plain matmul is \texttt{x @ W.T}. If you use einsum with correctly-labelled axes, this problem disappears.
+\end{keyidea}
+
+% ---------------- §3.3 ----------------
+\hsec{§3.3.1}{Parameter initialisation}{17}
+
+Bad starting weights can make gradients vanish or explode. Pre-norm Transformers are fairly robust, but init still affects speed. Use exactly these (details come in Assignment 3):
+
+\begin{formula}
+\begin{tabular}{ll}
+Linear weights: & $\mathcal N\!\left(0,\ \sigma^2=\dfrac{2}{d_{in}+d_{out}}\right)$ truncated at $[-3\sigma,\,3\sigma]$\\[8pt]
+Embedding: & $\mathcal N(0,\,1)$ truncated at $[-3,\,3]$\\[4pt]
+RMSNorm gain: & all ones ($\mathbb 1$)
+\end{tabular}
+\end{formula}
+Use \texttt{torch.nn.init.trunc\_normal\_} for the truncated normals.
+
+\textbf{Worked example.} Linear with $d_{in}=1600$, $d_{out}=1600$: $\sigma^2 = 2/3200 = 0.000625$, so $\sigma = 0.025$ and weights lie in $[-0.075,\ 0.075]$.
+
+\begin{keyidea}[Trap · \texttt{trunc\_normal\_} arguments]
+\texttt{trunc\_normal\_(w, mean, std, a, b)} takes the \textbf{standard deviation} (not variance) and the cut-offs \texttt{a}, \texttt{b} as \textbf{absolute values}, not multiples of $\sigma$. So pass \texttt{std=sigma, a=-3*sigma, b=3*sigma}. Passing $a=-3$, $b=3$ for a Linear layer silently does no truncation.
+\end{keyidea}
+
+\hsec{§3.3.2}{The Linear module}{17--18}
+
+A linear layer computes
+\begin{formula}
+$y = Wx$ \qquad (eq.~3) \qquad $W\in\mathbb R^{d_{out}\times d_{in}}$, \textbf{no bias} (like most modern LLMs)
+\end{formula}
+
+\textbf{Worked example.} $W=\begin{pmatrix}1&2\\0&-1\\3&1\end{pmatrix}$ (so $d_{in}=2$, $d_{out}=3$), $x=\begin{pmatrix}2\\1\end{pmatrix}$:
+$Wx = (1\cdot2+2\cdot1,\ 0\cdot2-1\cdot1,\ 3\cdot2+1\cdot1) = (4,\,-1,\,7)$. With an input of shape \shape{2, 4, 2} the output is \shape{2, 4, 3}: only the last axis changes.
+
+\begin{exam}[--- Problem \texttt{linear} (1 point)]
+\textbf{Interface:} \texttt{\_\_init\_\_(self, in\_features, out\_features, device=None, dtype=None)} and \texttt{forward(self, x) -> Tensor}. Mirrors \texttt{nn.Linear} minus the bias.
+
+\textbf{Make sure to:}
+\begin{itemize}
+\item subclass \texttt{nn.Module} and call the superclass constructor;
+\item store the parameter as $W$ (shape \shape{out, in}), \textbf{not} $W^\top$, inside an \texttt{nn.Parameter};
+\item \textbf{not} use \texttt{nn.Linear} or \texttt{nn.functional.linear};
+\item initialise with the §3.3.1 settings via \texttt{trunc\_normal\_}.
+\end{itemize}
+\textbf{Test:} implement \texttt{adapters.run\_linear} (load the given weights, e.g.\ with \texttt{load\_state\_dict}), then \texttt{uv run pytest -k test\_linear}.
+\end{exam}
+
+\hsec{§3.3.3}{The Embedding module}{18--19}
+
+The first layer maps each integer token ID to a vector of length $D$. The embedding matrix has shape \shape{vocab\_size, d\_model}; \texttt{forward} simply \textbf{indexes rows} with a \texttt{LongTensor} of IDs of shape \shape{batch\_size, sequence\_length}, giving \shape{batch\_size, sequence\_length, d\_model}.
+
+\textbf{Worked example.} $V=4$, $D=2$, matrix rows $E_0=(0.1,0.2)$, $E_1=(0.3,0.4)$, $E_2=(0.5,0.6)$, $E_3=(0.7,0.8)$. IDs \texttt{[[2, 0, 2]]} give \texttt{[[(0.5,0.6), (0.1,0.2), (0.5,0.6)]]}, shape \shape{1, 3, 2}. A repeated ID gets the same row; in backward, gradients for both copies add into row 2.
+
+\begin{simple}
+The embedding is a lookup table. Token 2 always fetches row 2. Training slowly moves each row so that tokens used in similar ways end up with similar vectors.
+\end{simple}
+
+\begin{exam}[--- Problem \texttt{embedding} (1 point)]
+\textbf{Interface:} \texttt{\_\_init\_\_(self, num\_embeddings, embedding\_dim, device=None, dtype=None)}; \texttt{forward(self, token\_ids) -> Tensor}.
+
+\textbf{Make sure to:} subclass \texttt{nn.Module}; call the superclass constructor; store the matrix as an \texttt{nn.Parameter} with \textbf{\texttt{d\_model} as the final dimension}; \textbf{not} use \texttt{nn.Embedding} or \texttt{nn.functional.embedding}; initialise $\mathcal N(0,1)$ truncated at $\pm3$ with \texttt{trunc\_normal\_}.
+
+\textbf{Test:} \texttt{adapters.run\_embedding}, then \texttt{uv run pytest -k test\_embedding}.
+\end{exam}

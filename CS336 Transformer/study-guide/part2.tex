@@ -1,0 +1,189 @@
+% ---------------- §3.4 ----------------
+\hsec{§3.4}{The pre-norm Transformer block}{19}
+
+Each block has two \term{sub-layers}: multi-head self-attention, and a position-wise feed-forward network.
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[font=\sffamily\small,box/.style={draw,rounded corners,minimum width=2.2cm,minimum height=0.6cm,align=center},>=Stealth]
+\node[box,fill=claylight] (pa) at (0,0) {sub-layer};
+\node[box,fill=yellow!20] (pn) at (0,-1) {Norm};
+\node[circle,draw,fill=sagebg] (pp) at (0,1) {$+$};
+\draw[->] (0,-1.9)--(pn); \draw[->] (pn)--(pa); \draw[->] (pa)--(pp);
+\draw[->] (-1.6,-1.6)--(-1.6,1)--(pp);
+\draw (0,-1.6)--(-1.6,-1.6);
+\draw[->] (pp)--(0,1.8);
+\node[above] at (0,1.8) {\textbf{pre-norm} (ours)};
+\node[box,fill=claylight] (qa) at (6,-0.6) {sub-layer};
+\node[circle,draw,fill=sagebg] (qp) at (6,0.4) {$+$};
+\node[box,fill=yellow!20] (qn) at (6,1.3) {Norm};
+\draw[->] (6,-1.9)--(qa); \draw[->] (qa)--(qp); \draw[->] (qp)--(qn); \draw[->] (qn)--(6,2.0);
+\draw[->] (4.4,-1.6)--(4.4,0.4)--(qp); \draw (6,-1.6)--(4.4,-1.6);
+\node[above] at (6,2.0) {\textbf{post-norm} (original 2017)};
+\end{tikzpicture}\\
+{\sffamily\footnotesize\color{muted}My sketch (not in the handout)}
+\end{minipage}\end{center}
+
+\begin{itemize}
+\item \textbf{Post-norm} (Vaswani et al.\ 2017): residual add \emph{then} LayerNorm on the output.
+\item \textbf{Pre-norm}: LayerNorm on the \emph{input} of each sub-layer, plus one extra norm after the final block. Found to train more stably (Nguyen \& Salazar 2019; Xiong et al.\ 2020). Standard today (GPT-3, LLaMA, PaLM).
+\item Intuition: there is a clean \term{residual stream} with no normalisation from the input embeddings all the way to the output, which is thought to improve gradient flow.
+\end{itemize}
+
+\begin{keyidea}[Why the final norm is needed]
+In pre-norm, nothing on the main line is normalised, so the stream's scale can grow over $L$ blocks. The final RMSNorm (Figure 1, yellow) rescales it before the LM head.
+\end{keyidea}
+
+% ---------------- §3.4.1 ----------------
+\hsec{§3.4.1}{RMSNorm}{19--20}
+
+Following LLaMA, we replace LayerNorm with \term{RMSNorm} (Zhang \& Sennrich 2019). For one token's activation vector $a\in\mathbb R^{d_{model}}$:
+\begin{formula}
+$\displaystyle \mathrm{RMSNorm}(a_i) = \frac{a_i}{\mathrm{RMS}(a)}\,g_i,\qquad \mathrm{RMS}(a)=\sqrt{\frac{1}{d_{model}}\sum_{i=1}^{d_{model}} a_i^2 + \varepsilon}$ \quad (eq.~4)
+\end{formula}
+\begin{itemize}
+\item $g_i$ --- learnable \term{gain}, one per feature ($d_{model}$ parameters), initialised to 1.
+\item $\varepsilon$ --- small constant for stability, usually \texttt{1e-5}. It sits \textbf{inside} the square root.
+\item The mean is over the \textbf{feature} axis (last axis) only --- each token is normalised separately.
+\end{itemize}
+
+\textbf{Worked example.} $a=(3,4)$, $g=(1,1)$, ignore $\varepsilon$: mean of squares $=(9+16)/2=12.5$, $\mathrm{RMS}=\sqrt{12.5}=3.5355$. Output $=(3/3.5355,\ 4/3.5355)=(0.8485,\ 1.1314)$. Check: the RMS of the output is 1. Scaling the input by 10 gives the \emph{same} output.
+
+\begin{background}[RMSNorm vs.\ LayerNorm]
+LayerNorm subtracts the mean, divides by the standard deviation, then applies gain \emph{and bias}. RMSNorm skips the mean-subtraction and the bias: cheaper, and works as well in practice.
+\end{background}
+
+\subsection*{Upcasting}
+Squaring large numbers in low precision (float16/bfloat16) can overflow. So the forward pass must look like:
+\begin{lstlisting}[numbers=none]
+in_dtype = x.dtype
+x = x.to(torch.float32)
+# ... RMSNorm in float32 ...
+return result.to(in_dtype)
+\end{lstlisting}
+Example: in float16, $300^2=90000 > 65504$ (the float16 max) $\to$ \texttt{inf}. In float32 it is fine.
+
+\begin{exam}[--- Problem \texttt{rmsnorm} (1 point)]
+\textbf{Interface:} \texttt{\_\_init\_\_(self, d\_model: int, eps: float = 1e-5, device=None, dtype=None)}; \texttt{forward(self, x)} takes \shape{batch\_size, sequence\_length, d\_model} and returns the same shape.
+
+\textbf{Remember:} upcast to \texttt{float32} before normalising, downcast to the original dtype at the end.
+
+\textbf{Test:} \texttt{adapters.run\_rmsnorm}, then \texttt{uv run pytest -k test\_rmsnorm}.
+\end{exam}
+
+% ---------------- §3.4.2 ----------------
+\hsec{§3.4.2}{Position-wise feed-forward network (SwiGLU)}{21--22}
+
+\begin{center}
+\begin{minipage}{0.42\linewidth}
+\fromfig{Figure 3 (handout p.~21) · SiLU vs.\ ReLU}{\includegraphics[width=\linewidth]{fig3.png}}
+\end{minipage}\hfill
+\begin{minipage}{0.54\linewidth}
+\textbf{What Figure 3 shows.} The $x$-axis is the input, the $y$-axis the output, both from $-5$ to $5$.
+\begin{itemize}
+\item \textbf{Green dashed} --- ReLU, $\max(0,x)$: flat 0 for $x<0$, a sharp corner at 0, then $y=x$.
+\item \textbf{Red dotted} --- identity $y=x$, for reference.
+\item \textbf{Blue solid} --- SiLU $x\sigma(x)$: matches ReLU for large $|x|$, but is \emph{smooth} at 0 and dips slightly below 0 (minimum $\approx-0.28$ near $x\approx-1.28$).
+\end{itemize}
+\end{minipage}
+\end{center}
+
+\subsection*{From the original FFN to SwiGLU}
+\begin{itemize}
+\item \textbf{Original} (Vaswani et al.): two linear maps with ReLU between; inner width typically $4\times d_{model}$.
+\item \textbf{Modern} (Llama 3, Qwen 2.5): change the activation to \textbf{SiLU} and add a \textbf{gate} (GLU). No bias terms (since PaLM / LLaMA).
+\end{itemize}
+
+\begin{formula}
+\begin{tabular}{rl}
+SiLU / Swish: & $\mathrm{SiLU}(x)=x\cdot\sigma(x)=\dfrac{x}{1+e^{-x}}$ \quad (eq.~5)\\[8pt]
+GLU: & $\mathrm{GLU}(x,W_1,W_2)=\sigma(W_1x)\odot W_2x$ \quad (eq.~6)\\[6pt]
+SwiGLU FFN: & $\mathrm{FFN}(x)=W_2\big(\mathrm{SiLU}(W_1x)\odot W_3x\big)$ \quad (eq.~7)
+\end{tabular}
+\end{formula}
+Shapes: $x\in\mathbb R^{d_{model}}$, $W_1,W_3\in\mathbb R^{d_{ff}\times d_{model}}$, $W_2\in\mathbb R^{d_{model}\times d_{ff}}$; $\odot$ is element-wise multiply.
+
+\begin{itemize}
+\item \textbf{Why gating?} Dauphin et al.: GLUs ``reduce the vanishing gradient problem \ldots by providing a linear path for the gradients while retaining non-linear capabilities.''
+\item \textbf{Why it works?} Shazeer (2020) showed SwiGLU beats ReLU and SiLU on language modelling and famously wrote: \emph{``We offer no explanation as to why these architectures seem to work; we attribute their success, as all else, to divine benevolence.''} Keep an empirical mindset. (You will compare SwiGLU vs.\ SiLU later in the assignment.)
+\end{itemize}
+
+\subsection*{The $\tfrac83$ width rule}
+\begin{formula}
+$d_{ff}\approx \tfrac{8}{3}\,d_{model}$, rounded to a multiple of 64
+\end{formula}
+\textbf{Why $8/3$?} A ReLU FFN with width $4D$ has $2\cdot D\cdot4D=8D^2$ weights. SwiGLU has \emph{three} matrices, $3DF$ weights; setting $3DF=8D^2$ gives $F=\tfrac83D$ --- same parameter budget.
+
+\textbf{Worked example.} $D=1600$: $\tfrac83\cdot1600=4266.7$. Multiples of 64 nearby: $4224$ (off by 42.7) and $4288$ (off by 21.3) $\Rightarrow d_{ff}=4288$ (matches the GPT-2 XL config on p.~27). Likewise $768\to2048$, $1024\to2752$, $1280\to3392$.
+
+\textbf{Worked example (gating).} Take 2 inner units with $W_1x=(0,\,2)$ and $W_3x=(7,\,3)$. $\mathrm{SiLU}(0)=0$, $\mathrm{SiLU}(2)=2\cdot\sigma(2)=2\cdot0.8808=1.7616$. Gated vector $=(0\cdot7,\ 1.7616\cdot3)=(0,\ 5.285)$, which then goes through $W_2$. Unit 1 is fully ``closed'' by its gate even though its value was 7.
+
+\begin{simple}
+$W_3x$ proposes some content; $\mathrm{SiLU}(W_1x)$ is a set of dimmer switches deciding how much of each piece to let through; $W_2$ maps the result back to width $D$.
+\end{simple}
+
+\begin{exam}[--- Problem \texttt{positionwise\_feedforward} (2 points)]
+Implement the SwiGLU FFN (SiLU + GLU). You \textbf{may use \texttt{torch.sigmoid}} here for numerical stability. Set $d_{ff}\approx\tfrac83 d_{model}$, a multiple of 64 (but when the test passes a \texttt{d\_ff}, use the one given).
+
+\textbf{Test:} \texttt{adapters.run\_swiglu}, then \texttt{uv run pytest -k test\_swiglu}.
+
+\textbf{Trap:} SiLU goes on the $W_1$ branch only. $W_1$ and $W_3$ are \shape{d\_ff, d\_model}; $W_2$ is \shape{d\_model, d\_ff}.
+\end{exam}
+
+% ---------------- §3.4.3 ----------------
+\hsec{§3.4.3}{Relative positional embeddings: RoPE}{22--23}
+
+\begin{background}[Why position is needed at all]
+Attention is a weighted average over a \emph{set}: shuffle the tokens and each output just moves with its token. Without position information ``dog bites man'' = ``man bites dog''. Older models \emph{added} a position vector to the embeddings; RoPE instead \emph{rotates} queries and keys inside every attention layer.
+\end{background}
+
+\subsection*{The definition}
+For the query at position $i$, $q^{(i)}=W_qx^{(i)}\in\mathbb R^d$, apply a rotation $R^i$: $q'^{(i)}=R^iq^{(i)}$. $R^i$ rotates each \textbf{adjacent pair} of entries $q^{(i)}_{2k-1:2k}$ as a 2-D vector by angle
+\begin{formula}
+$\displaystyle \theta_{i,k}=\frac{i}{\Theta^{(2k-2)/d}},\qquad k\in\{1,\dots,d/2\}$
+\qquad
+$R^i_k=\begin{pmatrix}\cos\theta_{i,k} & -\sin\theta_{i,k}\\ \sin\theta_{i,k} & \cos\theta_{i,k}\end{pmatrix}$ \ (eq.~8)
+\end{formula}
+The full $d\times d$ matrix is \term{block-diagonal} (eq.~9): $R^i=\mathrm{diag}(R^i_1,R^i_2,\dots,R^i_{d/2})$ with $2\times2$ zero blocks elsewhere. Keys get the same treatment with their own position: $k'^{(j)}=R^jk^{(j)}$. \textbf{RoPE has no learnable parameters.}
+
+\begin{center}\begin{minipage}{\linewidth}\centering
+\begin{tikzpicture}[scale=1.25,>=Stealth,font=\small]
+\draw[->,muted] (-0.3,0)--(2.1,0) node[right]{$x_{2r}$};
+\draw[->,muted] (0,-0.3)--(0,1.9) node[above]{$x_{2r+1}$};
+\draw[->,thick,bluegray] (0,0)--(1.6,0.5) node[right]{$(a,b)$};
+\draw[->,thick,clay] (0,0)--(0.85,1.42) node[above right]{$(a',b')$};
+\draw[clay] (0.62,0.19) arc (17:59:0.65); \node[clay] at (0.78,0.55) {$\phi$};
+\node[right,align=left] at (2.6,0.9) {$a'=a\cos\phi-b\sin\phi$\\[2pt]$b'=a\sin\phi+b\cos\phi$\\[2pt]$\phi=i\cdot\Theta^{-2r/d}$ \ (0-indexed pair $r$)};
+\end{tikzpicture}\\
+{\sffamily\footnotesize\color{muted}My sketch (not in the handout): one pair rotated by its angle}
+\end{minipage}\end{center}
+
+\begin{keyidea}[Trap · 1-indexed handout vs.\ 0-indexed code; pairing convention]
+Handout pair $k$ = entries $(2k-1,2k)$, 1-indexed. In code, pair $r=k-1$ = entries $(2r,2r+1)$ = \texttt{x[...,0::2]} and \texttt{x[...,1::2]}, angle $i\cdot\Theta^{-2r/d}$. Pair 0 turns 1 radian per position. Many libraries (HF \texttt{rotate\_half}, GPT-NeoX) pair $r$ with $r+d/2$ instead --- also valid RoPE but \textbf{different numbers}. The tests expect the handout's \emph{adjacent} pairing.
+\end{keyidea}
+
+\subsection*{Why rotations encode relative position}
+Rotations are orthogonal ($R^\top=R^{-1}$) and same-plane rotations add angles ($R^{-i}R^j=R^{j-i}$), so
+\begin{formula}
+$(R^iq)^\top(R^jk)=q^\top (R^i)^\top R^j k = q^\top R^{\,j-i}\,k$
+\end{formula}
+The attention score depends on positions \textbf{only through the offset $j-i$}. Rotations also preserve length, so RoPE never rescales $q$ or $k$.
+
+\textbf{Worked example ($d=4$, $\Theta=10000$).} Frequencies $\Theta^{0}=1$ and $\Theta^{-2/4}=0.01$. At position 1, $(1,0,1,0)\mapsto(\cos1,\sin1,\cos0.01,\sin0.01)\approx(0.5403,0.8415,0.99995,0.0100)$. With $q=(1,2,-1,0.5)$, $k=(0.3,-1,2,1)$: rotated score at positions $(2,5)$ is $0.46945$, and at $(4,7)$ also $0.46945$ (same offset 3). The unrotated $q\cdot k=-3.2$. Position 0 is always the identity.
+
+\textbf{Multi-scale ``clock hands''.} Pair $r$ has wavelength $2\pi\Theta^{2r/d}$ tokens. With $d=8$: $\approx6.3,\ 63,\ 628,\ 6283$ tokens. Fast pairs resolve nearby offsets; slow pairs barely move and can match content over long ranges.
+
+\subsection*{Efficient implementation (handout p.~23)}
+\begin{itemize}
+\item Do \textbf{not} build the $d\times d$ matrix; use element-wise $\cos$/$\sin$ on the even/odd entries --- $O(d)$ instead of $O(d^2)$.
+\item $\cos\theta_{i,k}$, $\sin\theta_{i,k}$ depend only on $(\Theta,d,i)$, so \textbf{reuse them across layers and batches}. Optionally one RoPE module shared by all layers.
+\item Store them as a 2-D precomputed buffer, shape \shape{max\_seq\_len, d\_k/2}, via \texttt{self.register\_buffer(..., persistent=False)} --- \textbf{not} an \texttt{nn.Parameter} (we don't learn them). \texttt{persistent=False} keeps them out of the \texttt{state\_dict}.
+\item Slice the tables with \texttt{token\_positions} (don't assume positions are \texttt{0..T-1}).
+\end{itemize}
+
+\begin{exam}[--- Problem \texttt{rope} (2 points)]
+Class \texttt{RotaryPositionalEmbedding}.
+
+\textbf{Interface:} \texttt{\_\_init\_\_(self, theta: float, d\_k: int, max\_seq\_len: int, device=None)} --- build buffers. \texttt{forward(self, x, token\_positions)}: \texttt{x} is \shape{..., seq\_len, d\_k} with \textbf{any number of batch dims}; \texttt{token\_positions} is \shape{..., seq\_len}; return the same shape as \texttt{x}. Use the positions to slice the cos/sin tables along the sequence dimension.
+
+\textbf{Test:} \texttt{adapters.run\_rope}, then \texttt{uv run pytest -k test\_rope}.
+\end{exam}
